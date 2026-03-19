@@ -17,6 +17,10 @@
 #define RTP_PAYLOAD_TYPE "96"
 #define SOUP_HTTP_PORT 57778
 #define STUN_SERVER "stun.l.google.com:19302"
+#define V4L2_DEFAULT_DEVICE "/dev/video0"
+
+/* Video device: default V4L2_DEFAULT_DEVICE, overridden by --device or env SENDONLY_VIDEO_DEVICE */
+static const gchar *v4l2_device = NULL;
 
 typedef struct _ReceiverEntry ReceiverEntry;
 
@@ -173,14 +177,17 @@ create_receiver_entry (SoupWebsocketConnection * connection)
   g_signal_connect (G_OBJECT (connection), "message",
       G_CALLBACK (soup_websocket_message_cb), (gpointer) receiver_entry);
 
-  error = NULL;
-  receiver_entry->pipeline =
-      gst_parse_launch ("webrtcbin name=webrtcbin stun-server=stun://"
-      STUN_SERVER " "
-      "v4l2src ! videorate ! videoscale ! video/x-raw,width=640,height=360,framerate=15/1 ! videoconvert ! queue max-size-buffers=1 ! x264enc bitrate=600 speed-preset=ultrafast tune=zerolatency key-int-max=15 ! video/x-h264,profile=constrained-baseline ! queue max-size-time=100000000 ! h264parse ! "
-      "rtph264pay config-interval=-1 name=payloader ! "
-      "application/x-rtp,media=video,encoding-name=H264,payload="
-      RTP_PAYLOAD_TYPE " ! webrtcbin. ", &error);
+  {
+    gchar *pipeline_str = g_strdup_printf (
+        "webrtcbin name=webrtcbin stun-server=stun://" STUN_SERVER " "
+        "v4l2src device=%s ! videorate ! videoscale ! video/x-raw,width=640,height=360,framerate=15/1 ! videoconvert ! queue max-size-buffers=1 ! x264enc bitrate=600 speed-preset=ultrafast tune=zerolatency key-int-max=15 ! video/x-h264,profile=constrained-baseline ! queue max-size-time=100000000 ! h264parse ! "
+        "rtph264pay config-interval=-1 name=payloader ! "
+        "application/x-rtp,media=video,encoding-name=H264,payload=" RTP_PAYLOAD_TYPE " ! webrtcbin. ",
+        v4l2_device);
+    error = NULL;
+    receiver_entry->pipeline = gst_parse_launch (pipeline_str, &error);
+    g_free (pipeline_str);
+  }
   if (error != NULL) {
     g_error ("Could not create WebRTC pipeline: %s\n", error->message);
     g_error_free (error);
@@ -540,9 +547,35 @@ main (int argc, char *argv[])
   GMainLoop *mainloop;
   SoupServer *soup_server;
   GHashTable *receiver_entry_table;
+  GError *error = NULL;
+  GOptionContext *opt_ctx;
+  gchar *device_opt = NULL;
+  static GOptionEntry entries[] = {
+    { "device", 'd', 0, G_OPTION_ARG_STRING, &device_opt, "V4L2 video device (e.g. /dev/video10)", "DEVICE" },
+    { NULL }
+  };
 
   setlocale (LC_ALL, "");
   gst_init (&argc, &argv);
+
+  opt_ctx = g_option_context_new (NULL);
+  g_option_context_add_main_entries (opt_ctx, entries, NULL);
+  if (!g_option_context_parse (opt_ctx, &argc, &argv, &error)) {
+    g_printerr ("Option parsing failed: %s\n", error->message);
+    g_error_free (error);
+    g_option_context_free (opt_ctx);
+    return 1;
+  }
+  g_option_context_free (opt_ctx);
+
+  /* Config priority: --device > env SENDONLY_VIDEO_DEVICE > default */
+  if (device_opt != NULL && device_opt[0] != '\0')
+    v4l2_device = device_opt;
+  else if (g_getenv ("SENDONLY_VIDEO_DEVICE") != NULL)
+    v4l2_device = g_getenv ("SENDONLY_VIDEO_DEVICE");
+  else
+    v4l2_device = V4L2_DEFAULT_DEVICE;
+  gst_print ("Using video device: %s\n", v4l2_device);
 
   receiver_entry_table =
       g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL,
